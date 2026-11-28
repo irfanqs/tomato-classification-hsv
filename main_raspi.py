@@ -3,6 +3,8 @@ import numpy as np
 import time
 import threading
 
+from telegram_bot import SortStats, create_bot
+
 try:
     import RPi.GPIO as GPIO
     from RPLCD.i2c import CharLCD
@@ -13,7 +15,10 @@ except ImportError:
 
 # ===================== CONFIG =====================
 CAMERA_INDEX   = 0   # Logitech C270 ada di /dev/video0 (konfirmasi via v4l2-ctl)
-ROI_SIZE       = 300
+ROI_SIZE       = 150   # disesuaikan dengan resolusi 320x240
+FRAME_WIDTH    = 320   # resolusi kecil = loop lebih cepat di Raspi
+FRAME_HEIGHT   = 240
+SHOW_PREVIEW   = True  # False = matikan jendela preview (lebih cepat)
 USE_CENTER_ROI = True
 
 # GPIO pin servo (BCM numbering)
@@ -30,9 +35,12 @@ LCD_I2C_ADDR = 0x27     # cek dengan: sudo i2cdetect -y 1
 LCD_I2C_PORT = 1        # /dev/i2c-1
 
 # Logika deteksi
-CONFIRM_FRAMES = 5      # jumlah frame konsisten sebelum servo dipicu
+CONFIRM_FRAMES = 3      # jumlah frame konsisten sebelum servo dipicu
 DEFLECT_SEC    = 0.8    # lama servo deflect sebelum kembali netral (detik)
-COOLDOWN_SEC   = 1.5    # jeda minimum antar aksi (detik)
+NOTIFY_EACH_SORT = True # kirim notifikasi Telegram setiap tomat disortir
+
+COOLDOWN_SEC   = 1.0    # jeda minimum antar aksi (detik)
+RETURN_SEC     = 0.4    # waktu servo kembali ke netral sebelum sinyal dimatikan
 
 # ===================== HSV RANGES =====================
 GREEN_LO  = np.array([25,  30,  40]);  GREEN_HI  = np.array([95,  255, 255])
@@ -279,16 +287,25 @@ def _lcd_write(line1, line2=""):
 
 
 def _servo_deflect(pwm, label_text):
-    """Putar servo ke posisi deflect, tahan, lalu kembali netral."""
+    """Putar servo ke posisi deflect, tahan, lalu kembali netral.
+    Kembalikan True jika berhasil, False jika servo error."""
     if pwm is None:
         print(f"[SERVO] deflect {DEFLECT_SEC}s untuk '{label_text}' (simulasi)")
         time.sleep(DEFLECT_SEC)
-        return
-    pwm.ChangeDutyCycle(DC_DEFLECT)
-    time.sleep(DEFLECT_SEC)
-    pwm.ChangeDutyCycle(DC_NEUTRAL)
-    time.sleep(1.0)  # beri waktu servo bergerak balik ke netral sebelum sinyal dimatikan
-    pwm.ChangeDutyCycle(0)
+        return True
+    try:
+        pwm.ChangeDutyCycle(DC_DEFLECT)
+        time.sleep(DEFLECT_SEC)
+        pwm.ChangeDutyCycle(DC_NEUTRAL)
+        time.sleep(RETURN_SEC)  # beri waktu servo bergerak balik ke netral sebelum sinyal dimatikan
+        pwm.ChangeDutyCycle(0)
+        return True
+    except Exception as e:
+        print(f"[SERVO] Error: {e}")
+        return False
+
+def _now_text():
+    return time.strftime("%d/%m/%Y %H:%M:%S")
 
 # ===================== KLASIFIKASI =====================
 
@@ -351,6 +368,11 @@ def main():
         cleanup_hardware()
         raise RuntimeError(f"Kamera index={CAMERA_INDEX} tidak bisa dibuka")
 
+    # Buffer 1 frame: selalu proses frame terbaru, bukan frame lama yang menumpuk
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+
     # Warmup webcam USB — buang frame awal yang kosong/corrupt
     time.sleep(0.5)
     for _ in range(10):
@@ -358,83 +380,131 @@ def main():
 
     print("Kamera aktif. Tekan 'q' untuk keluar.")
 
+    stats = SortStats()
+    hw_state = {"camera_ok": True, "servo_ok": True}
+
+    def status_provider():
+        return {"Kamera": hw_state["camera_ok"],
+                "Servo": hw_state["servo_ok"] and (pwm_r is not None or not IS_RASPI),
+                "LCD": lcd is not None or not IS_RASPI}
+
+    bot = create_bot(stats, status_provider)
+    if bot:
+        bot.start()
+        bot.broadcast("🟢 <b>Sistem sortir tomat ONLINE</b>\n" + _now_text())
+
+    def record_sort(label, ok, response_sec):
+        stats.record(label, ok, response_sec)
+        if not ok:
+            hw_state["servo_ok"] = False
+        if bot and NOTIFY_EACH_SORT:
+            bot.broadcast(bot.sort_notification(label, ok, response_sec))
+
     label_history   = []
+    streak_start_t  = time.time()   # kapan label saat ini mulai terdeteksi
     last_action_t   = 0.0
     status_text     = "Menunggu tomat..."
     servo_busy      = False
+    fps_t0          = time.time()
+    fps_count       = 0
 
     def on_servo_done():
         nonlocal servo_busy
         servo_busy = False
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            print("Gagal membaca frame.")
-            break
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                print("Gagal membaca frame.")
+                hw_state["camera_ok"] = False
+                if bot:
+                    bot.broadcast("❌ <b>Kamera gagal membaca frame</b> — program berhenti")
+                break
 
-        H, W = frame.shape[:2]
-        roi_size = min(ROI_SIZE, H, W)
+            H, W = frame.shape[:2]
+            roi_size = min(ROI_SIZE, H, W)
 
-        if USE_CENTER_ROI:
-            x0 = (W - roi_size) // 2
-            y0 = (H - roi_size) // 2
-        else:
-            x0 = max(0, min(W - roi_size, 162))
-            y0 = max(0, min(H - roi_size, 418))
+            if USE_CENTER_ROI:
+                x0 = (W - roi_size) // 2
+                y0 = (H - roi_size) // 2
+            else:
+                x0 = max(0, min(W - roi_size, 162))
+                y0 = max(0, min(H - roi_size, 418))
 
-        roi     = frame[y0:y0+roi_size, x0:x0+roi_size]
-        hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+            roi     = frame[y0:y0+roi_size, x0:x0+roi_size]
+            hsv_roi = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-        label, r, g, y = classify_roi(hsv_roi)
+            label, r, g, y = classify_roi(hsv_roi)
 
-        # Akumulasi history untuk konfirmasi
-        label_history.append(label)
-        if len(label_history) > CONFIRM_FRAMES:
-            label_history.pop(0)
+            # Akumulasi history untuk konfirmasi
+            if not label_history or label_history[-1] != label:
+                streak_start_t = time.time()
+            label_history.append(label)
+            if len(label_history) > CONFIRM_FRAMES:
+                label_history.pop(0)
 
-        confirmed = (
-            len(label_history) == CONFIRM_FRAMES
-            and all(lbl == label for lbl in label_history)
-            and label != "NONE"
-        )
+            confirmed = (
+                len(label_history) == CONFIRM_FRAMES
+                and all(lbl == label for lbl in label_history)
+                and label != "NONE"
+            )
 
-        now = time.time()
-        if confirmed and not servo_busy and (now - last_action_t) > COOLDOWN_SEC:
-            last_action_t = now
-            servo_busy    = True
-            label_history.clear()
+            now = time.time()
+            fps_count += 1
+            if now - fps_t0 >= 2.0:
+                print(f"[FPS] {fps_count / (now - fps_t0):.1f}")
+                fps_t0, fps_count = now, 0
 
-            if label == "RIPE (MERAH)":
-                status_text = ">> MERAH  ->  Kanan"
-                _lcd_write("RIPE  (MERAH)", "Pilah -> KANAN")
-                def _task_r():
-                    _servo_deflect(pwm_r, label)
-                    on_servo_done()
-                threading.Thread(target=_task_r, daemon=True).start()
+            if confirmed and not servo_busy and (now - last_action_t) > COOLDOWN_SEC:
+                last_action_t = now
+                servo_busy    = True
+                label_history.clear()
+                response_sec  = now - streak_start_t
 
-            elif label == "SEMI-RIPE (KUNING/ORANYE)":
-                status_text = "<< KUNING  ->  Kiri"
-                _lcd_write("SEMI-RIPE", "Pilah <- KIRI")
-                def _task_l():
-                    _servo_deflect(pwm_l, label)
-                    on_servo_done()
-                threading.Thread(target=_task_l, daemon=True).start()
+                if label == "RIPE (MERAH)":
+                    status_text = ">> MERAH  ->  Kanan"
+                    def _task_r(lbl=label, rt=response_sec):
+                        ok = _servo_deflect(pwm_r, lbl)
+                        on_servo_done()
+                        record_sort(lbl, ok, rt)
+                    threading.Thread(target=_task_r, daemon=True).start()
+                    # LCD di thread terpisah supaya I2C tidak menahan main loop
+                    threading.Thread(target=_lcd_write, args=("RIPE  (MERAH)", "Pilah -> KANAN"), daemon=True).start()
 
-            else:  # UNRIPE (HIJAU) — lewat lurus
-                status_text = "-- HIJAU  ->  Lurus"
-                _lcd_write("UNRIPE (HIJAU)", "Lurus / Lewat")
-                servo_busy = False   # tidak ada aksi servo
+                elif label == "SEMI-RIPE (KUNING/ORANYE)":
+                    status_text = "<< KUNING  ->  Kiri"
+                    def _task_l(lbl=label, rt=response_sec):
+                        ok = _servo_deflect(pwm_l, lbl)
+                        on_servo_done()
+                        record_sort(lbl, ok, rt)
+                    threading.Thread(target=_task_l, daemon=True).start()
+                    threading.Thread(target=_lcd_write, args=("SEMI-RIPE", "Pilah <- KIRI"), daemon=True).start()
 
-        draw_ui(frame, x0, y0, roi_size, label, r, g, y, status_text)
-        cv2.imshow("Tomato Sorter", frame)
+                else:  # UNRIPE (HIJAU) — lewat lurus
+                    status_text = "-- HIJAU  ->  Lurus"
+                    threading.Thread(target=_lcd_write, args=("UNRIPE (HIJAU)", "Lurus / Lewat"), daemon=True).start()
+                    servo_busy = False   # tidak ada aksi servo
+                    record_sort(label, True, response_sec)
 
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
+            if SHOW_PREVIEW:
+                draw_ui(frame, x0, y0, roi_size, label, r, g, y, status_text)
+                cv2.imshow("Tomato Sorter", frame)
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
 
-    cap.release()
-    cv2.destroyAllWindows()
-    cleanup_hardware()
+    except KeyboardInterrupt:
+        print("\nDihentikan (Ctrl+C).")
+    finally:
+        cap.release()
+        cv2.destroyAllWindows()
+        cleanup_hardware()
+        if bot:
+            # Rekap akhir dikirim sinkron supaya terkirim sebelum program keluar
+            text = bot.rekap_text("🏁 <b>REKAP AKHIR PENYORTIRAN</b>")
+            for cid in list(bot.chat_ids):
+                bot.send_text(cid, text)
+            bot.stop()
 
 
 if __name__ == "__main__":

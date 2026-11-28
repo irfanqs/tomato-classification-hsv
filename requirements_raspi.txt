@@ -3,3 +3,5 @@ numpy
 RPi.GPIO
 RPLCD
 smbus2
+requests
+matplotlib
