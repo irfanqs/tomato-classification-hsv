@@ -9,7 +9,8 @@ Perintah:
   /help    daftar perintah
 
 Bot memakai HTTP Bot API langsung (long polling) di thread terpisah,
-jadi tidak menahan loop kamera. Token dibaca dari env TELEGRAM_BOT_TOKEN.
+jadi tidak menahan loop kamera. Token dibaca dari bot_config.py
+atau env TELEGRAM_BOT_TOKEN.
 Chat yang menerima notifikasi: env TELEGRAM_CHAT_ID (opsional, pisahkan
 dengan koma) ditambah setiap chat yang mengirim /start.
 """
@@ -299,12 +300,24 @@ class TomatoBot:
         return self._to_png(fig)
 
 
+def _load_config():
+    """Ambil token & chat id dari bot_config.py (jika ada). Env lebih prioritas."""
+    try:
+        import bot_config
+        return (getattr(bot_config, "TELEGRAM_BOT_TOKEN", ""),
+                str(getattr(bot_config, "TELEGRAM_CHAT_ID", "")))
+    except ImportError:
+        return "", ""
+
+
 def create_bot(stats, status_provider):
-    """Buat bot dari env. Kembalikan None jika token tidak ada."""
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    """Buat bot dari env atau bot_config.py. Kembalikan None jika token tidak ada."""
+    cfg_token, cfg_chat = _load_config()
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or cfg_token).strip()
     if not token:
-        print("[BOT] TELEGRAM_BOT_TOKEN tidak di-set — bot Telegram dinonaktifkan")
+        print("[BOT] Token tidak ditemukan (bot_config.py / TELEGRAM_BOT_TOKEN) "
+              "— bot Telegram dinonaktifkan")
         return None
-    chat_ids = [int(c) for c in os.environ.get("TELEGRAM_CHAT_ID", "").split(",")
-                if c.strip()]
+    chat_raw = os.environ.get("TELEGRAM_CHAT_ID") or cfg_chat
+    chat_ids = [int(c) for c in chat_raw.split(",") if c.strip()]
     return TomatoBot(token, stats, status_provider, chat_ids)
