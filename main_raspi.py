@@ -39,7 +39,8 @@ CONFIRM_FRAMES = 3      # jumlah frame konsisten sebelum servo dipicu
 DEFLECT_SEC    = 0.8    # lama servo deflect sebelum kembali netral (detik)
 NOTIFY_EACH_SORT = True # kirim notifikasi Telegram setiap tomat disortir
 
-COOLDOWN_SEC   = 1.0    # jeda minimum antar aksi (detik)
+COOLDOWN_SEC   = 1.0    # jeda deteksi sesudah aksi selesai (detik)
+WAIT_CLEAR     = True   # tunggu ROI kosong (tomat lewat) sebelum deteksi berikutnya
 RETURN_SEC     = 0.4    # waktu servo kembali ke netral sebelum sinyal dimatikan
 
 # ===================== HSV RANGES =====================
@@ -405,11 +406,13 @@ def main():
     last_action_t   = 0.0
     status_text     = "Menunggu tomat..."
     servo_busy      = False
+    wait_clear      = False   # True = tomat terakhir belum keluar dari ROI
     fps_t0          = time.time()
     fps_count       = 0
 
     def on_servo_done():
-        nonlocal servo_busy
+        nonlocal servo_busy, last_action_t
+        last_action_t = time.time()   # jeda dihitung dari servo selesai, bukan mulai
         servo_busy = False
 
     try:
@@ -456,9 +459,15 @@ def main():
                 print(f"[FPS] {fps_count / (now - fps_t0):.1f}")
                 fps_t0, fps_count = now, 0
 
-            if confirmed and not servo_busy and (now - last_action_t) > COOLDOWN_SEC:
+            # Tomat sudah keluar dari ROI: boleh deteksi tomat berikutnya
+            if wait_clear and label == "NONE":
+                wait_clear = False
+
+            if (confirmed and not servo_busy and not wait_clear
+                    and (now - last_action_t) > COOLDOWN_SEC):
                 last_action_t = now
                 servo_busy    = True
+                wait_clear    = WAIT_CLEAR
                 label_history.clear()
                 response_sec  = now - streak_start_t
 
