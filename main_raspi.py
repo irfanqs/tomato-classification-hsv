@@ -14,7 +14,7 @@ except ImportError:
     print("[SIMULASI] RPi.GPIO / RPLCD tidak ditemukan — servo & LCD dinonaktifkan")
 
 # ===================== CONFIG =====================
-CAMERA_INDEX   = 0   # Logitech C270 ada di /dev/video0 (konfirmasi via v4l2-ctl)
+CAMERA_INDEX   = 0   # index yang dicoba duluan; kalau gagal otomatis cari di semua /dev/video*
 ROI_SIZE       = 150   # disesuaikan dengan resolusi 320x240
 FRAME_WIDTH    = 320   # resolusi kecil = loop lebih cepat di Raspi
 FRAME_HEIGHT   = 240
@@ -61,20 +61,48 @@ lcd   = None
 pwm_r = None
 pwm_l = None
 
-def find_camera_index(max_index=5):
-    """Cari index kamera yang valid (bisa buka dan baca frame)."""
-    for idx in range(max_index):
-        cap = cv2.VideoCapture(idx)
-        if not cap.isOpened():
-            cap.release()
-            continue
-        # Webcam USB butuh warmup — buang beberapa frame awal
-        time.sleep(0.5)
-        for _ in range(5):
-            cap.read()
-        ret, _ = cap.read()
+def _open_camera(idx):
+    """Buka kamera pakai backend V4L2 (di Linux), fallback ke default."""
+    cap = cv2.VideoCapture(idx, cv2.CAP_V4L2) if hasattr(cv2, "CAP_V4L2") else cv2.VideoCapture(idx)
+    if not cap.isOpened():
         cap.release()
-        if ret:
+        cap = cv2.VideoCapture(idx)
+    return cap
+
+
+def _camera_works(idx):
+    """True jika index bisa dibuka DAN benar-benar menghasilkan frame."""
+    cap = _open_camera(idx)
+    if not cap.isOpened():
+        cap.release()
+        return False
+    # Webcam USB butuh warmup — buang beberapa frame awal
+    time.sleep(0.5)
+    ok = False
+    for _ in range(10):
+        ret, frame = cap.read()
+        if ret and frame is not None:
+            ok = True
+            break
+    cap.release()
+    return ok
+
+
+def _candidate_indices():
+    """Daftar index /dev/videoN yang ada (Raspi 5 punya banyak node non-kamera)."""
+    import glob, re
+    idxs = sorted(int(m.group(1)) for p in glob.glob("/dev/video*")
+                  if (m := re.match(r"/dev/video(\d+)$", p)))
+    return idxs or list(range(5))
+
+
+def find_camera_index(preferred=None):
+    """Cari index kamera yang valid (bisa buka dan baca frame)."""
+    idxs = _candidate_indices()
+    if preferred is not None and preferred >= 0:
+        idxs = [preferred] + [i for i in idxs if i != preferred]
+    for idx in idxs:
+        if _camera_works(idx):
             return idx
     return -1
 
@@ -96,15 +124,18 @@ def check_pinouts():
     
     # 2. Camera Check
     global CAMERA_INDEX
-    if CAMERA_INDEX == -1:
-        print("    Mencari kamera (auto-detect)...")
+    if CAMERA_INDEX < 0 or not _camera_works(CAMERA_INDEX):
+        if CAMERA_INDEX >= 0:
+            print(f"    Kamera index {CAMERA_INDEX} gagal, mencari kamera lain (auto-detect)...")
+        else:
+            print("    Mencari kamera (auto-detect)...")
         CAMERA_INDEX = find_camera_index()
 
     if CAMERA_INDEX >= 0:
         print(f"[+] Kamera (Index {CAMERA_INDEX})            : OK (Terdeteksi)")
     else:
         print(f"[X] Kamera                       : ERROR (TIDAK TERDETEKSI!)")
-        errors.append("Kamera tidak terdeteksi di index manapun (0-4). Hubungkan Kamera USB/Pi Camera.")
+        errors.append("Kamera tidak terdeteksi di /dev/video* manapun. Cek kabel USB webcam (lihat: v4l2-ctl --list-devices).")
         all_ok = False
         
     # 3. I2C LCD Check
@@ -364,7 +395,7 @@ def main():
     check_pinouts()
     init_hardware()
 
-    cap = cv2.VideoCapture(CAMERA_INDEX)
+    cap = _open_camera(CAMERA_INDEX)
     if not cap.isOpened():
         cleanup_hardware()
         raise RuntimeError(f"Kamera index={CAMERA_INDEX} tidak bisa dibuka")
