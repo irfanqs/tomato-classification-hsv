@@ -40,7 +40,8 @@ DEFLECT_SEC    = 0.8    # lama servo deflect sebelum kembali netral (detik)
 NOTIFY_EACH_SORT = True # kirim notifikasi Telegram setiap tomat disortir
 
 COOLDOWN_SEC   = 1.0    # jeda deteksi sesudah aksi selesai (detik)
-WAIT_CLEAR     = True   # tunggu ROI kosong (tomat lewat) sebelum deteksi berikutnya
+WAIT_CLEAR     = True   # tunggu tomat lama pergi sebelum deteksi berikutnya
+CLEAR_DIFF     = 25     # beda rata-rata piksel ROI (0-255) yang dianggap "benda sudah ganti"
 RETURN_SEC     = 0.4    # waktu servo kembali ke netral sebelum sinyal dimatikan
 
 # ===================== HSV RANGES =====================
@@ -438,6 +439,8 @@ def main():
     status_text     = "Menunggu tomat..."
     servo_busy      = False
     wait_clear      = False   # True = tomat terakhir belum keluar dari ROI
+    sorted_label    = None    # label tomat yang terakhir dipilah
+    sorted_snapshot = None    # gambar ROI (grayscale kecil) saat tomat terakhir dipilah
     fps_t0          = time.time()
     fps_count       = 0
 
@@ -490,15 +493,34 @@ def main():
                 print(f"[FPS] {fps_count / (now - fps_t0):.1f}")
                 fps_t0, fps_count = now, 0
 
-            # Tomat sudah keluar dari ROI: boleh deteksi tomat berikutnya
-            if wait_clear and label == "NONE":
-                wait_clear = False
+            # Tomat lama sudah pergi / diganti: boleh deteksi tomat berikutnya.
+            # Dulu hanya lepas kalau ROI terbaca "NONE", padahal background
+            # (papan/conveyor berwarna) sering tidak pernah terbaca NONE,
+            # jadi sistem macet di label pertama ("RIPE ... KANAN").
+            if wait_clear:
+                roi_small = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (32, 32))
+                diff = float(np.mean(cv2.absdiff(roi_small, sorted_snapshot)))
+                if label == "NONE":
+                    reason = "ROI kosong"
+                elif confirmed and label != sorted_label:
+                    reason = f"label berubah -> {label}"
+                elif diff > CLEAR_DIFF:
+                    reason = f"benda berganti (diff={diff:.0f})"
+                else:
+                    reason = None
+                if reason:
+                    wait_clear  = False
+                    status_text = "Menunggu tomat..."
+                    print(f"[INFO] Siap deteksi berikutnya: {reason}")
+                    threading.Thread(target=_lcd_write, args=("Tomato Sorter", "Menunggu tomat"), daemon=True).start()
 
             if (confirmed and not servo_busy and not wait_clear
                     and (now - last_action_t) > COOLDOWN_SEC):
                 last_action_t = now
                 servo_busy    = True
                 wait_clear    = WAIT_CLEAR
+                sorted_label  = label
+                sorted_snapshot = cv2.resize(cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY), (32, 32))
                 label_history.clear()
                 response_sec  = now - streak_start_t
 
