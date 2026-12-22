@@ -7,7 +7,7 @@ ROI_SIZE       = 300    # ukuran kotak ROI (pixel)
 USE_CENTER_ROI = True   # True = ROI di tengah frame
 
 # ==== HSV ranges ====
-GREEN_LO  = np.array([25,  30,  40]);  GREEN_HI  = np.array([95,  255, 255])
+GREEN_LO  = np.array([36,  30,  40]);  GREEN_HI  = np.array([95,  255, 255])
 YELLOW_LO = np.array([12,  60,  60]);  YELLOW_HI = np.array([35,  255, 255])
 RED1_LO   = np.array([0,   70,  50]);  RED1_HI   = np.array([10,  255, 255])
 RED2_LO   = np.array([170, 70,  50]);  RED2_HI   = np.array([180, 255, 255])
@@ -37,7 +37,7 @@ def classify_roi(hsv_roi, s_min=35, v_min=40):
     g_ratio = np.count_nonzero(green  & valid) / valid_area
     y_ratio = np.count_nonzero(yellow & valid) / valid_area
 
-    if g_ratio >= 0.28:
+    if g_ratio >= 0.40:
         label = "UNRIPE (HIJAU)"
     elif y_ratio >= 0.14:
         label = "SEMI-RIPE (KUNING/ORANYE)"
